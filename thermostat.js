@@ -48,6 +48,7 @@ const thermostat_control_component = "boolean:200";
 const target_t_component = "number:200";
 const measured_t_component = "number:201";
 const time_hysteresis = 60;
+const watchdog_period = 60013;
 
 let last_action_time = Shelly.getComponentStatus("sys").uptime - time_hysteresis;
 let waiting = false;
@@ -91,9 +92,8 @@ function thermostat(reason) {
 }
 
 Virtual.getHandle(thermostat_control_component).on("change", function(ev_info){thermostat("Status changed");});
-
 Virtual.getHandle(target_t_component).on("change", function(ev_info){thermostat("Target T changed");});
-
 Virtual.getHandle(measured_t_component).on("change", function(ev_info){thermostat("Measured T changed");});
+Timer.set(watchdog_period, true, thermostat, "Watchdog");
 
 thermostat("Initialization");
