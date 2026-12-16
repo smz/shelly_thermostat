@@ -1,99 +1,211 @@
+/* @meta {
+  "vc": {
+    "thermostat_control": {
+      "type": "boolean",
+      "config": {
+        "name": "Thermostat control",
+        "persisted": true,
+        "default_value": false,
+        "meta": {"ui": {"view": "toggle"}}
+      }
+    },
+    "measured_t": {
+      "type": "number",
+      "config": {
+        "name": "Measured temperature",
+        "persisted": true,
+        "default_value": 20,
+        "meta": {"ui": {"view": "label", "unit": "°C", "step": 0.1}}
+      }
+    },
+    "target_t": {
+      "type": "number",
+      "config": {
+        "name": "Target temperature",
+        "persisted": true,
+        "default_value": 20,
+        "min": 5,
+        "max": 30,
+        "meta": {"ui": {"view": "slider", "unit": "°C", "step": 0.5}}
+      }
+    },
+    "thermostat_group": {
+      "type": "group",
+      "config": {"name": "Thermostat"},
+      "members": ["@thermostat_control", "@measured_t", "@target_t"]
+    }
+  }
+} */
+
 // thermostat.js
-//
-// Copyright (c) 2024 Sergio Manzi
-// 
-// This script creates a local virtual thermostat (for heating) using Shelly devices.
-// By "local" I mean that there is no need for internet/cloud connection, nor integration into any home automation hub.
-// The thermostat is meant to run as a script on a Sheely device (tested on a Mini 1 G3) whose relay
-// will be used to turn on/off the heating system.
-// Besides a Shelly +H&T G3 will be used to measure the ambient temperature.
-//
-// The implementation is done through the use of three virtual components (possiblly grouped toghether):
-//    1) a "boolean" to control the state (ON/OFF) of the virtual thermostat (thermostat_control_component)
-//    2) a "number" (slider) used to set the target tmperature (target_t_component)
-//    3) a "number" (label) updated by the Shelly +H&T G3 with current ambient temperature (measured_t_component)
-//
-// Hysteresis is implemented as a time constant (in seconds) controlling the minimum time between changes of state
-//
-// On the Shelly +H&T G3 an action must be defined to act on temperature changes:
-//      http://<thermostat_IP_address>/rpc/Number.Set?id=<measured_t_component_ID>&value=$temperature
-//          such as:
-//      http://192.168.0.100/rpc/Number.Set?id=201&value=$temperature
-//
-// Schedules can be implemented as local schedules modifying the state of the thermostat_control_component and/or
-// the value of the target_t_component.
-//
-// License:
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-// 
-// The above copyright notice and this permission notice (including the next paragraph)
-// shall be included in all copies or substantial portions of the Software.
-// 
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
+// Version 2.0
+// Copyright (c) 2024-2026 Sergio Manzi
 
- 
-const thermostat_control_component = "boolean:200";
-const target_t_component = "number:200";
-const measured_t_component = "number:201";
-const time_hysteresis = 60;
-const watchdog_period = 60013;
+let CONFIG = {
+    relay_id: 0,                        // id of the switch driving the heating system
+    min_switch_interval_s: 60,          // minimum time between two relay changes (seconds)
+    sensor_timeout_s: 1080,             // no new measurement for this long => relay OFF (seconds), 0 = disabled
+    endpoint_name: "measure",           // /script/<id>/<endpoint_name>?t=<temperature>, "" = no endpoint
+    off_bypasses_interval: true,        // turning the thermostat OFF switches the relay off immediately
+    watchdog_period_ms: 60013           // periodic re-evaluation, in case an event was missed
+};
 
-let last_action_time = Shelly.getComponentStatus("sys").uptime - time_hysteresis;
-let waiting = false;
+let h_control = Script.getVcHandle("thermostat_control");
+let h_target = Script.getVcHandle("target_t");
+let h_measured = Script.getVcHandle("measured_t");
+let measured_t = h_measured.getValue();
+let switch_component = "switch:" + CONFIG.relay_id;
+let min_interval_ms = CONFIG.min_switch_interval_s * 1000;
+let sensor_timeout_ms = CONFIG.sensor_timeout_s * 1000;
 
-function thermostat(reason) {
-    thermostat_status = Virtual.getHandle(thermostat_control_component).getValue();
-    measured_t = Virtual.getHandle(measured_t_component).getValue();
-    target_t = Virtual.getHandle(target_t_component).getValue();
+// Allow the very first switching to happen immediately after start
+let last_change_ms = Shelly.getUptimeMs() - min_interval_ms;
 
-    print(reason,
-	      "- Thermostat is", thermostat_status ? "ON" : "OFF", 
-	      ", Measured temperature is", measured_t, "C°",
-		  ", Target temperature is", target_t, "C°");
+// The sensor gets a full timeout period after script start to report
+let last_measure_ms = Shelly.getUptimeMs() - sensor_timeout_ms;
+let sensor_stale = false;
+let delay_timer = null;
 
-    current_relay_status = Shelly.getComponentStatus("switch:0").output;
-    print("Current relay status is", current_relay_status ? "ON" : "OFF");
+function log(msg) {
+    print("[thermostat]", msg);
+}
 
-    new_relay_status = thermostat_status && (target_t > measured_t);
-
-    if (new_relay_status != current_relay_status) {
-        print("Turning relay", new_relay_status ? "ON" : "OFF");
-        current_time = Shelly.getComponentStatus("sys").uptime;
-        elapsed_time = current_time - last_action_time;
-        if (elapsed_time >= time_hysteresis) {
-            Shelly.call("Switch.Set", {id:0, on:new_relay_status});
-            last_action_time = Shelly.getComponentStatus("sys").uptime;
-            waiting = false;
-        } else {
-            if (waiting) {
-                print("Already waiting...");
-            } else {
-                time_to_wait = time_hysteresis - elapsed_time;
-                print("Changed to soon: delaying for", time_to_wait, "seconds");
-                Timer.set(time_to_wait * 1000, false, thermostat, "Delayed action");
-                waiting = true;
-            }
-         }
-    } else {
-        print("New relay status == current relay status, skipping");
+function cancel_delay() {
+    if (delay_timer !== null) {
+        Timer.clear(delay_timer);
+        delay_timer = null;
     }
 }
 
-Virtual.getHandle(thermostat_control_component).on("change", function(ev_info){thermostat("Status changed");});
-Virtual.getHandle(target_t_component).on("change", function(ev_info){thermostat("Target T changed");});
-Virtual.getHandle(measured_t_component).on("change", function(ev_info){thermostat("Measured T changed");});
-Timer.set(watchdog_period, true, thermostat, "Watchdog");
+// Temperature formatted for the log; safe even if the value is not a number
+// (so that the validity check in thermostat() is always reached)
+function format_t(t) {
+    return (typeof t === "number") ? t.toFixed(1) + "°C" : "invalid (" + t + ")";
+}
 
-thermostat("Initialization");
+function thermostat(reason) {
+    let enabled = h_control.getValue();
+    let target_t = h_target.getValue();
+
+    let sw = Shelly.getComponentStatus(switch_component);
+    if (!sw) {
+        log("ERROR: " + switch_component + " not found");
+        return;
+    }
+    let relay_on = sw.output;
+
+    // Stale sensor detection (logged only when the state changes)
+    let stale = sensor_timeout_ms > 0 && (Shelly.getUptimeMs() - last_measure_ms) > sensor_timeout_ms;
+    if (stale !== sensor_stale) {
+        sensor_stale = stale;
+        if (stale) {
+            log("WARNING: no measurement received for more than " + CONFIG.sensor_timeout_s +
+                " seconds: sensor considered stale, failing safe (relay OFF)");
+        } else {
+            log("New measurement received: resuming normal operation");
+        }
+    }
+
+    log(reason +
+        " - Thermostat is " + (enabled ? "ON" : "OFF") +
+        ", target T is " + format_t(target_t) +
+        ", measured T is " + format_t(measured_t) +
+        (sensor_stale ? " (STALE)" : "") +
+        ", relay is " + (relay_on ? "ON" : "OFF"));
+
+    // Decide the wanted relay state
+    let want_on;
+    if (!enabled) {
+        want_on = false;
+    } else if (sensor_stale) {
+        want_on = false;
+    } else if (typeof measured_t !== "number" || typeof target_t !== "number") {
+        log("Invalid measured/target temperature, failing safe (relay OFF)");
+        want_on = false;
+    } else {
+        want_on = measured_t < target_t;
+    }
+
+    if (want_on === relay_on) {
+        cancel_delay();         // nothing to do (any pending change is obsolete)
+        return;
+    }
+
+    // Enforce the minimum interval between relay changes (switching OFF for safety is never delayed
+    // when the sensor is stale, and optionally when the thermostat is turned OFF)
+    let wait_ms = min_interval_ms - (Shelly.getUptimeMs() - last_change_ms);
+    if (!want_on && (sensor_stale || (!enabled && CONFIG.off_bypasses_interval))) {
+        wait_ms = 0;
+    }
+    if (wait_ms > 0) {
+        if (delay_timer === null) {
+            log("Relay should be " + (want_on ? "ON" : "OFF") +
+                " while it is " + (relay_on ? "ON" : "OFF") +
+                ", but its status changed too soon: delaying action for " + Math.round(wait_ms / 1000) + " seconds");
+            // small margin so that the interval is surely elapsed when the timer fires
+            delay_timer = Timer.set(wait_ms + 100, false, function () {
+                delay_timer = null;
+                thermostat("Delayed action");
+            });
+        }
+        return;
+    }
+
+    cancel_delay();
+    log("Turning relay " + (want_on ? "ON" : "OFF"));
+    let previous_change_ms = last_change_ms;
+    last_change_ms = Shelly.getUptimeMs();
+    Shelly.call("Switch.Set", { id: CONFIG.relay_id, on: want_on }, function (res, err_code, err_msg) {
+        if (err_code !== 0) {
+            log("ERROR: Switch.Set failed: " + err_code + " " + err_msg);
+            last_change_ms = previous_change_ms;    // allow a retry at the next evaluation
+        }
+    });
+}
+
+// Endpoint called by the temperature sensor at every report: /script/<id>/<CONFIG.endpoint_name>?t=<temperature>
+function on_measure(request, response) {
+    let q = request.query || "";
+    let pos = q.indexOf("t=");
+    let value = null;
+    if (pos >= 0) {
+        let s = q.slice(pos + 2);
+        let end = s.indexOf("&");
+        if (end >= 0) {
+            s = s.slice(0, end);
+        }
+        value = JSON.parse(s);      // returns null if s is not a valid number
+    }
+    if (typeof value !== "number") {
+        log("ERROR: endpoint invalid query \"" + q + "\"");
+        response.code = 400;
+        response.body = "Bad request: expected ?t=<temperature>";
+        response.send();
+        return;
+    }
+    last_measure_ms = Shelly.getUptimeMs();
+    h_measured.setValue(value);
+    measured_t = value;
+//  measured_t and h_measured.getValue() can be different because h_measured.setValue() is applied asynchronously
+//  log("DEBUG - measured_t = " + format_t(measured_t));
+//  log("DEBUG - h_measured.getValue() = " + format_t(h_measured.getValue()));
+    response.code = 200;
+    response.body = "OK";
+    response.send();
+    thermostat("Measurement received");
+}
+
+if (!h_control || !h_target || !h_measured) {
+    log("ERROR: virtual components not found: check the @meta declaration at the top of the script");
+} else {
+    if (CONFIG.endpoint_name !== "") {
+        HTTPServer.registerEndpoint(CONFIG.endpoint_name, on_measure);
+    }
+
+    h_control.on("change", function () { thermostat("Status changed"); });
+    h_target.on("change", function () { thermostat("Target T changed"); });
+    h_measured.on("change", function (event) { measured_t = event.value; last_measure_ms = Shelly.getUptimeMs(); });
+    Timer.set(CONFIG.watchdog_period_ms, true, function () { thermostat("Watchdog"); });
+
+    thermostat("Initialization");
+}
