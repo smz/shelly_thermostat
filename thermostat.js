@@ -6,7 +6,7 @@
         "name": "Thermostat control",
         "persisted": true,
         "default_value": false,
-        "meta": {"ui": {"view": "toggle"}}
+        "meta": {"ui": {"view": "toggle", "titles": ["OFF", "ON"]}}
       }
     },
     "measured_t": {
@@ -29,16 +29,25 @@
         "meta": {"ui": {"view": "slider", "unit": "°C", "step": 0.5}}
       }
     },
+    "heating": {
+      "type": "boolean",
+      "config": {
+        "name": "Heating",
+        "persisted": true,
+        "default_value": false,
+        "meta": {"ui": {"view": "label", "titles": ["OFF", "ON"]}}
+      }
+    },
     "thermostat_group": {
       "type": "group",
       "config": {"name": "Thermostat"},
-      "members": ["@thermostat_control", "@measured_t", "@target_t"]
+      "members": ["@thermostat_control", "@measured_t", "@target_t", "@heating"]
     }
   }
 } */
 
 // thermostat.js
-// Version 2.0
+// Version 2.0.1
 // Copyright (c) 2024-2026 Sergio Manzi
 
 let CONFIG = {
@@ -53,6 +62,7 @@ let CONFIG = {
 let h_control = Script.getVcHandle("thermostat_control");
 let h_target = Script.getVcHandle("target_t");
 let h_measured = Script.getVcHandle("measured_t");
+let h_heating = Script.getVcHandle("heating");
 let measured_t = h_measured.getValue();
 let switch_component = "switch:" + CONFIG.relay_id;
 let min_interval_ms = CONFIG.min_switch_interval_s * 1000;
@@ -90,9 +100,10 @@ function thermostat(reason) {
     let sw = Shelly.getComponentStatus(switch_component);
     if (!sw) {
         log("ERROR: " + switch_component + " not found");
-        return;
+        die("Missing switch component");
     }
     let relay_on = sw.output;
+    h_heating.setValue(relay_on);
 
     // Stale sensor detection (logged only when the state changes)
     let stale = sensor_timeout_ms > 0 && (Shelly.getUptimeMs() - last_measure_ms) > sensor_timeout_ms;
@@ -120,18 +131,19 @@ function thermostat(reason) {
     } else if (sensor_stale) {
         want_on = false;
     } else if (typeof measured_t !== "number" || typeof target_t !== "number") {
-        log("Invalid measured/target temperature, failing safe (relay OFF)");
+        log("WARNING: Invalid measured/target temperature, failing safe (relay OFF)");
         want_on = false;
     } else {
         want_on = measured_t < target_t;
     }
 
     if (want_on === relay_on) {
-        cancel_delay();         // nothing to do (any pending change is obsolete)
+        // nothing to do (any pending change is obsolete)
+        cancel_delay();
         return;
     }
 
-    // Enforce the minimum interval between relay changes (switching OFF for safety is never delayed
+    // Enforce the minimum interval between relay changes (for safety switching OFF is never delayed
     // when the sensor is stale, and optionally when the thermostat is turned OFF)
     let wait_ms = min_interval_ms - (Shelly.getUptimeMs() - last_change_ms);
     if (!want_on && (sensor_stale || (!enabled && CONFIG.off_bypasses_interval))) {
@@ -141,9 +153,8 @@ function thermostat(reason) {
         if (delay_timer === null) {
             log("Relay should be " + (want_on ? "ON" : "OFF") +
                 " while it is " + (relay_on ? "ON" : "OFF") +
-                ", but its status changed too soon: delaying action for " + Math.round(wait_ms / 1000) + " seconds");
-            // small margin so that the interval is surely elapsed when the timer fires
-            delay_timer = Timer.set(wait_ms + 100, false, function () {
+                ", but its state changed too soon: delaying action for " + Math.round(wait_ms / 1000) + " seconds");
+            delay_timer = Timer.set(wait_ms, false, function () {
                 delay_timer = null;
                 thermostat("Delayed action");
             });
@@ -157,8 +168,10 @@ function thermostat(reason) {
     last_change_ms = Shelly.getUptimeMs();
     Shelly.call("Switch.Set", { id: CONFIG.relay_id, on: want_on }, function (res, err_code, err_msg) {
         if (err_code !== 0) {
-            log("ERROR: Switch.Set failed: " + err_code + " " + err_msg);
+            log("WARNING: Switch.Set failed: " + err_code + " " + err_msg);
             last_change_ms = previous_change_ms;    // allow a retry at the next evaluation
+        } else {
+            h_heating.setValue(want_on);
         }
     });
 }
@@ -177,7 +190,7 @@ function on_measure(request, response) {
         value = JSON.parse(s);      // returns null if s is not a valid number
     }
     if (typeof value !== "number") {
-        log("ERROR: endpoint invalid query \"" + q + "\"");
+        log("WARNING: endpoint invalid query \"" + q + "\"");
         response.code = 400;
         response.body = "Bad request: expected ?t=<temperature>";
         response.send();
@@ -195,8 +208,9 @@ function on_measure(request, response) {
     thermostat("Measurement received");
 }
 
-if (!h_control || !h_target || !h_measured) {
+if (!h_control || !h_target || !h_measured || !h_heating) {
     log("ERROR: virtual components not found: check the @meta declaration at the top of the script");
+    die("Missing virtual components");
 } else {
     if (CONFIG.endpoint_name !== "") {
         HTTPServer.registerEndpoint(CONFIG.endpoint_name, on_measure);
